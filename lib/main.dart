@@ -267,8 +267,6 @@ class _CameraScreenState extends State<CameraScreen>
       } catch (_) {}
 
       _snack('Photo saved to gallery (album: GPS Camera)');
-    } on GeolocatorException catch (e) {
-      _snack('Could not get location: ${e.toString()}');
     } catch (e) {
       _snack('Error: $e');
     } finally {
