@@ -36,6 +36,20 @@ jobs:
           sed -i '/<manifest/a\    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />\n    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />\n    <uses-permission android:name="android.permission.INTERNET" />' android/app/src/main/AndroidManifest.xml
           sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/; s/minSdkVersion flutter.minSdkVersion/minSdkVersion 24/' android/app/build.gradle*
 
+      - name: Force newer compileSdk for all plugins
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/compilesdk.gradle <<'EOF'
+          gradle.beforeProject { p ->
+            p.afterEvaluate { q ->
+              def ext = q.extensions.findByName('android')
+              if (ext != null) {
+                ext.compileSdkVersion 36
+              }
+            }
+          }
+          EOF
+
       - run: flutter pub get
 
       - run: flutter build apk --release
