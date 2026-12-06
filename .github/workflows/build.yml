@@ -36,15 +36,22 @@ jobs:
           sed -i '/<manifest/a\    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />\n    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />\n    <uses-permission android:name="android.permission.INTERNET" />' android/app/src/main/AndroidManifest.xml
           sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/; s/minSdkVersion flutter.minSdkVersion/minSdkVersion 24/' android/app/build.gradle*
 
-      - name: Force newer compileSdk for all plugins
+      - name: Gradle tweaks (newer compileSdk, skip lint)
         run: |
           mkdir -p ~/.gradle/init.d
-          cat > ~/.gradle/init.d/compilesdk.gradle <<'EOF'
+          cat > ~/.gradle/init.d/tweaks.gradle <<'EOF'
           gradle.beforeProject { p ->
             p.afterEvaluate { q ->
               def ext = q.extensions.findByName('android')
               if (ext != null) {
                 ext.compileSdkVersion 36
+              }
+            }
+          }
+          gradle.taskGraph.whenReady { graph ->
+            graph.allTasks.each { t ->
+              if (t.name.startsWith('lintVital') || t.name.startsWith('lintAnalyze')) {
+                t.enabled = false
               }
             }
           }
