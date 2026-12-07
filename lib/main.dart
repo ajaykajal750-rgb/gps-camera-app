@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
@@ -14,12 +15,18 @@ import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
 import 'package:image/image.dart' as img;
 import 'package:intl/intl.dart' show DateFormat;
+import 'package:shared_preferences/shared_preferences.dart';
 
 late List<CameraDescription> _cameras;
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  _cameras = await availableCameras();
+  await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
+  try {
+    _cameras = await availableCameras();
+  } catch (_) {
+    _cameras = [];
+  }
   runApp(const GpsCameraApp());
 }
 
@@ -41,37 +48,18 @@ class GpsCameraApp extends StatelessWidget {
 }
 
 // ---------------------------------------------------------------------------
-// Background isolate helpers
+// Data classes
 // ---------------------------------------------------------------------------
 
-/// Fixes rotation and shrinks the photo to max 1280 px wide.
-Uint8List prepareImage(String path) {
-  var im = img.decodeImage(File(path).readAsBytesSync())!;
-  im = img.bakeOrientation(im);
-  if (im.width > 1280) {
-    im = img.copyResize(im, width: 1280);
-  }
-  return Uint8List.fromList(img.encodeJpg(im, quality: 92));
+class AppSettings {
+  int template = 0; // 0 classic, 1 compact, 2 minimal
+  int quality = 1; // 0 fast, 1 normal, 2 hd
+  int flash = 0; // 0 off, 1 auto, 2 on
+  bool grid = false;
+  bool showMap = true;
+  bool showWeather = true;
+  String album = 'GPS Camera';
 }
-
-/// Turns raw RGBA pixels into a JPEG.
-Uint8List encodeJpgFromRgba(Map<String, dynamic> args) {
-  final Uint8List rgba = args['rgba'] as Uint8List;
-  final int w = args['w'] as int;
-  final int h = args['h'] as int;
-  final im = img.Image.fromBytes(
-    width: w,
-    height: h,
-    bytes: rgba.buffer,
-    bytesOffset: rgba.offsetInBytes,
-    numChannels: 4,
-  );
-  return Uint8List.fromList(img.encodeJpg(im, quality: 90));
-}
-
-// ---------------------------------------------------------------------------
-// Drawing helpers
-// ---------------------------------------------------------------------------
 
 class StampRow {
   final IconData icon;
@@ -79,53 +67,126 @@ class StampRow {
   const StampRow(this.icon, this.text);
 }
 
-double drawText(
-  Canvas c,
-  String text,
-  Offset o, {
-  required double size,
-  FontWeight weight = FontWeight.w500,
-  Color color = Colors.white,
-  double maxWidth = 1000,
-  int maxLines = 1,
-}) {
-  final tp = TextPainter(
-    text: TextSpan(
-      text: text,
-      style: TextStyle(
-        fontSize: size,
-        fontWeight: weight,
-        color: color,
-        height: 1.15,
-      ),
-    ),
-    textDirection: TextDirection.ltr,
-    maxLines: maxLines,
-    ellipsis: '...',
-  )..layout(maxWidth: maxWidth);
-  tp.paint(c, o);
-  return tp.height;
+class StampResult {
+  final Uint8List rgba;
+  final int w;
+  final int h;
+  StampResult(this.rgba, this.w, this.h);
 }
 
-void drawIcon(Canvas c, IconData d, Offset o, double size, Color color) {
-  final tp = TextPainter(
-    text: TextSpan(
-      text: String.fromCharCode(d.codePoint),
-      style: TextStyle(
-        fontFamily: d.fontFamily,
-        package: d.fontPackage,
-        fontSize: size,
-        color: color,
-      ),
-    ),
-    textDirection: TextDirection.ltr,
-  )..layout();
-  tp.paint(c, o);
+class Addr {
+  final String title;
+  final String address;
+  const Addr(this.title, this.address);
 }
 
-String compass(num deg) {
-  const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
-  return dirs[((deg + 22.5) / 45).floor() % 8];
+class GeoContext {
+  final double lat;
+  final double lon;
+  final String title;
+  final String address;
+  final Map<String, dynamic>? weather;
+  final ui.Image? map;
+  final DateTime at;
+
+  GeoContext({
+    required this.lat,
+    required this.lon,
+    required this.title,
+    required this.address,
+    this.weather,
+    this.map,
+  }) : at = DateTime.now();
+}
+
+class StampData {
+  final String title;
+  final String address;
+  final String dateText;
+  final String coordText;
+  final List<StampRow> rows;
+  final ui.Image? map;
+  final ui.Image? logo;
+
+  const StampData({
+    required this.title,
+    required this.address,
+    required this.dateText,
+    required this.coordText,
+    required this.rows,
+    this.map,
+    this.logo,
+  });
+}
+
+class _Job {
+  final String path;
+  final int template;
+  final int maxShort;
+  final String album;
+  final StampData data;
+
+  _Job({
+    required this.path,
+    required this.template,
+    required this.maxShort,
+    required this.album,
+    required this.data,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Background isolate helper
+// ---------------------------------------------------------------------------
+
+/// Turns raw RGBA pixels into a JPEG (runs in a background isolate).
+Uint8List encodeJpgFromRgba(Map<String, dynamic> args) {
+  final Uint8List rgba = args['rgba'] as Uint8List;
+  final int w = args['w'] as int;
+  final int h = args['h'] as int;
+  final int q = args['q'] as int;
+  final im = img.Image.fromBytes(
+    width: w,
+    height: h,
+    bytes: rgba.buffer,
+    bytesOffset: rgba.offsetInBytes,
+    numChannels: 4,
+  );
+  return Uint8List.fromList(img.encodeJpg(im, quality: q));
+}
+
+// ---------------------------------------------------------------------------
+// Network helpers (address, map, weather)
+// ---------------------------------------------------------------------------
+
+Future<Addr> reverseGeocode(double lat, double lon) async {
+  try {
+    final marks = await placemarkFromCoordinates(lat, lon)
+        .timeout(const Duration(seconds: 5));
+    if (marks.isNotEmpty) {
+      final p = marks.first;
+      String clean(String? v) => (v ?? '').trim();
+      final place = [
+        clean(p.locality).isNotEmpty
+            ? clean(p.locality)
+            : clean(p.subAdministrativeArea),
+        clean(p.administrativeArea),
+        clean(p.country),
+      ].where((e) => e.isNotEmpty).toList();
+      final addr = <String>[
+        clean(p.name),
+        clean(p.street),
+        clean(p.subLocality),
+        clean(p.locality),
+        clean(p.postalCode),
+      ].where((e) => e.isNotEmpty).toSet().toList();
+      return Addr(
+        place.isNotEmpty ? place.join(', ') : 'Location',
+        addr.isNotEmpty ? addr.join(', ') : 'Address unavailable',
+      );
+    }
+  } catch (_) {}
+  return const Addr('Location', 'Address unavailable (offline)');
 }
 
 /// Builds a small map picture (OpenStreetMap tiles) with a pin on the spot.
@@ -146,7 +207,7 @@ Future<ui.Image?> fetchMapImage(double lat, double lon) async {
       final res = await http.get(
         Uri.parse('https://tile.openstreetmap.org/$zoom/$tx/$ty.png'),
         headers: {'User-Agent': 'GpsCameraApp/1.0'},
-      ).timeout(const Duration(seconds: 8));
+      ).timeout(const Duration(seconds: 5));
       if (res.statusCode != 200) throw Exception('tile ${res.statusCode}');
       final codec = await ui.instantiateImageCodec(res.bodyBytes);
       return (await codec.getNextFrame()).image;
@@ -189,7 +250,7 @@ Future<Map<String, dynamic>?> fetchWeather(double lat, double lon) async {
       'https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon'
       '&current=temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m',
     );
-    final res = await http.get(uri).timeout(const Duration(seconds: 8));
+    final res = await http.get(uri).timeout(const Duration(seconds: 5));
     if (res.statusCode != 200) return null;
     final data = jsonDecode(res.body) as Map<String, dynamic>;
     return data['current'] as Map<String, dynamic>?;
@@ -208,32 +269,112 @@ Future<ui.Image?> loadLogo() async {
   }
 }
 
-/// Draws the photo with the info card at the bottom. Returns RGBA pixels.
-Future<({Uint8List rgba, int w, int h})> composeStamp({
-  required Uint8List photoJpg,
-  required String title,
-  required String address,
-  required String dateText,
-  required String coordText,
-  required List<StampRow> rows,
-  ui.Image? map,
-  ui.Image? logo,
-}) async {
-  final codec = await ui.instantiateImageCodec(photoJpg);
-  final photo = (await codec.getNextFrame()).image;
-  final w = photo.width;
-  final h = photo.height;
-  final s = w / 1080.0;
+String compass(num deg) {
+  const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+  return dirs[((deg + 22.5) / 45).floor() % 8];
+}
 
-  final rec = ui.PictureRecorder();
-  final canvas = Canvas(rec);
-  canvas.drawImage(photo, Offset.zero, Paint());
+// ---------------------------------------------------------------------------
+// Drawing helpers
+// ---------------------------------------------------------------------------
 
-  // Card
+TextStyle _ts(double size, FontWeight weight, Color color, bool shadow) {
+  return TextStyle(
+    fontSize: size,
+    fontWeight: weight,
+    color: color,
+    height: 1.15,
+    shadows: shadow
+        ? const [
+            Shadow(color: Color(0xE6000000), blurRadius: 6, offset: Offset(0, 2))
+          ]
+        : null,
+  );
+}
+
+double drawText(
+  Canvas c,
+  String text,
+  Offset o, {
+  required double size,
+  FontWeight weight = FontWeight.w500,
+  Color color = Colors.white,
+  double maxWidth = 1000,
+  int maxLines = 1,
+  bool shadow = false,
+}) {
+  final tp = TextPainter(
+    text: TextSpan(text: text, style: _ts(size, weight, color, shadow)),
+    textDirection: TextDirection.ltr,
+    maxLines: maxLines,
+    ellipsis: '...',
+  )..layout(maxWidth: maxWidth);
+  tp.paint(c, o);
+  return tp.height;
+}
+
+/// Single line text that shrinks until it fits the given width.
+double drawFitText(
+  Canvas c,
+  String text,
+  Offset o, {
+  required double maxSize,
+  required double minSize,
+  required double maxWidth,
+  FontWeight weight = FontWeight.w500,
+  bool shadow = false,
+}) {
+  var size = maxSize;
+  late TextPainter tp;
+  while (true) {
+    tp = TextPainter(
+      text: TextSpan(text: text, style: _ts(size, weight, Colors.white, shadow)),
+      textDirection: TextDirection.ltr,
+      maxLines: 1,
+      ellipsis: '...',
+    )..layout();
+    if (tp.width <= maxWidth || size <= minSize) break;
+    size -= 2;
+  }
+  tp.layout(maxWidth: maxWidth);
+  tp.paint(c, o);
+  return tp.height;
+}
+
+void drawIcon(Canvas c, IconData d, Offset o, double size, Color color) {
+  final tp = TextPainter(
+    text: TextSpan(
+      text: String.fromCharCode(d.codePoint),
+      style: TextStyle(
+        fontFamily: d.fontFamily,
+        package: d.fontPackage,
+        fontSize: size,
+        color: color,
+      ),
+    ),
+    textDirection: TextDirection.ltr,
+  )..layout();
+  tp.paint(c, o);
+}
+
+void drawImageRounded(Canvas canvas, ui.Image im, Rect r, double radius) {
+  canvas.save();
+  canvas.clipRRect(RRect.fromRectAndRadius(r, Radius.circular(radius)));
+  canvas.drawImageRect(
+    im,
+    Rect.fromLTWH(0, 0, im.width.toDouble(), im.height.toDouble()),
+    r,
+    Paint()..filterQuality = FilterQuality.medium,
+  );
+  canvas.restore();
+}
+
+// Template 1: map on the left, text in the middle, weather on the right.
+void stampClassic(Canvas canvas, double w, double h, double s, StampData d) {
   final cardLeft = 20 * s;
   final cardRight = w - 20 * s;
   final cardBottom = h - 20 * s;
-  final cardH = 270 * s;
+  final cardH = 260 * s;
   final cardTop = cardBottom - cardH;
   canvas.drawRRect(
     RRect.fromLTRBR(
@@ -241,83 +382,210 @@ Future<({Uint8List rgba, int w, int h})> composeStamp({
     Paint()..color = const Color(0xCC1B1B1B),
   );
 
-  // Map thumbnail
-  final mapSize = 230 * s;
-  final mapRect = Rect.fromLTWH(
-    cardLeft + 18 * s,
-    cardTop + (cardH - mapSize) / 2,
-    mapSize,
-    mapSize,
-  );
-  canvas.save();
-  canvas.clipRRect(RRect.fromRectAndRadius(mapRect, Radius.circular(14 * s)));
-  if (map != null) {
-    canvas.drawImageRect(
-      map,
-      Rect.fromLTWH(0, 0, map.width.toDouble(), map.height.toDouble()),
-      mapRect,
-      Paint()..filterQuality = FilterQuality.medium,
+  var x0 = cardLeft + 24 * s;
+  if (d.map != null) {
+    final mapSize = 220 * s;
+    final mapRect = Rect.fromLTWH(
+      cardLeft + 18 * s,
+      cardTop + (cardH - mapSize) / 2,
+      mapSize,
+      mapSize,
     );
-  } else {
-    canvas.drawRect(mapRect, Paint()..color = const Color(0xFF3A3A3A));
-    drawIcon(
-      canvas,
-      Icons.location_on,
-      Offset(mapRect.center.dx - 40 * s, mapRect.center.dy - 48 * s),
-      80 * s,
-      const Color(0xFFE53935),
-    );
+    drawImageRounded(canvas, d.map!, mapRect, 14 * s);
+    x0 = mapRect.right + 22 * s;
   }
-  canvas.restore();
 
-  // Text block
-  final x0 = mapRect.right + 22 * s;
-  final colWidth = 200 * s;
+  final logoSize = 60 * s;
+  final colWidth = 190 * s;
   final colX = cardRight - 16 * s - colWidth;
-  final textWidth = colX - x0 - 10 * s;
-  var ty = cardTop + 22 * s;
-  ty += drawText(canvas, title, Offset(x0, ty),
-          size: 38 * s, weight: FontWeight.bold, maxWidth: textWidth) +
+  final wideW = cardRight - 16 * s - logoSize - 12 * s - x0;
+  final textW = colX - x0 - 8 * s;
+
+  var y = cardTop + 20 * s;
+  y += drawFitText(canvas, d.title, Offset(x0, y),
+          maxSize: 38 * s,
+          minSize: 22 * s,
+          maxWidth: wideW,
+          weight: FontWeight.bold) +
       4 * s;
-  ty += drawText(canvas, address, Offset(x0, ty),
-          size: 27 * s,
-          maxWidth: textWidth,
+  y += drawText(canvas, d.address, Offset(x0, y),
+          size: 26 * s,
+          maxWidth: textW,
           maxLines: 2,
           color: const Color(0xFFEEEEEE)) +
       6 * s;
-  ty += drawText(canvas, dateText, Offset(x0, ty),
-          size: 25 * s, maxWidth: textWidth) +
+  y += drawFitText(canvas, d.dateText, Offset(x0, y),
+          maxSize: 24 * s, minSize: 16 * s, maxWidth: textW) +
       6 * s;
-  drawText(canvas, coordText, Offset(x0, ty),
-      size: 25 * s, maxWidth: textWidth);
+  drawFitText(canvas, d.coordText, Offset(x0, y),
+      maxSize: 24 * s, minSize: 16 * s, maxWidth: textW);
 
-  // Logo (top right of card)
-  final logoSize = 60 * s;
-  if (logo != null) {
-    final logoRect = Rect.fromLTWH(
-      cardRight - 16 * s - logoSize,
-      cardTop + 14 * s,
-      logoSize,
-      logoSize,
+  if (d.logo != null) {
+    drawImageRounded(
+      canvas,
+      d.logo!,
+      Rect.fromLTWH(
+          cardRight - 16 * s - logoSize, cardTop + 14 * s, logoSize, logoSize),
+      12 * s,
     );
-    canvas.save();
-    canvas.clipRRect(RRect.fromRectAndRadius(logoRect, Radius.circular(12 * s)));
-    canvas.drawImageRect(
-      logo,
-      Rect.fromLTWH(0, 0, logo.width.toDouble(), logo.height.toDouble()),
-      logoRect,
-      Paint()..filterQuality = FilterQuality.medium,
-    );
-    canvas.restore();
   }
 
-  // Weather / altitude rows (right column)
   var ry = cardTop + 84 * s;
-  for (final r in rows) {
+  for (final r in d.rows) {
     drawIcon(canvas, r.icon, Offset(colX, ry), 30 * s, const Color(0xFF7FD6F5));
-    drawText(canvas, r.text, Offset(colX + 42 * s, ry + 1 * s),
-        size: 27 * s, maxWidth: colWidth - 42 * s);
-    ry += 38 * s;
+    drawText(canvas, r.text, Offset(colX + 40 * s, ry + 2 * s),
+        size: 26 * s, maxWidth: colWidth - 40 * s);
+    ry += 40 * s;
+  }
+}
+
+// Template 2: slim bar.
+void stampCompact(Canvas canvas, double w, double h, double s, StampData d) {
+  final cardLeft = 20 * s;
+  final cardRight = w - 20 * s;
+  final cardBottom = h - 20 * s;
+  final cardH = 190 * s;
+  final cardTop = cardBottom - cardH;
+  canvas.drawRRect(
+    RRect.fromLTRBR(
+        cardLeft, cardTop, cardRight, cardBottom, Radius.circular(18 * s)),
+    Paint()..color = const Color(0xCC101820),
+  );
+
+  var x0 = cardLeft + 22 * s;
+  if (d.map != null) {
+    final ms = 150 * s;
+    final mapRect = Rect.fromLTWH(
+        cardLeft + 16 * s, cardTop + (cardH - ms) / 2, ms, ms);
+    drawImageRounded(canvas, d.map!, mapRect, 12 * s);
+    x0 = mapRect.right + 20 * s;
+  }
+
+  final logoSize = 50 * s;
+  final colWidth = 150 * s;
+  final colX = cardRight - 14 * s - colWidth;
+  final textW = colX - x0 - 6 * s;
+  final wideW = cardRight - 14 * s - logoSize - 10 * s - x0;
+
+  var y = cardTop + 18 * s;
+  y += drawFitText(canvas, d.title, Offset(x0, y),
+          maxSize: 32 * s,
+          minSize: 20 * s,
+          maxWidth: wideW,
+          weight: FontWeight.bold) +
+      3 * s;
+  y += drawFitText(canvas, d.address, Offset(x0, y),
+          maxSize: 22 * s, minSize: 15 * s, maxWidth: textW) +
+      5 * s;
+  y += drawFitText(canvas, d.dateText, Offset(x0, y),
+          maxSize: 21 * s, minSize: 14 * s, maxWidth: textW) +
+      5 * s;
+  drawFitText(canvas, d.coordText, Offset(x0, y),
+      maxSize: 21 * s, minSize: 14 * s, maxWidth: textW);
+
+  if (d.logo != null) {
+    drawImageRounded(
+      canvas,
+      d.logo!,
+      Rect.fromLTWH(
+          cardRight - 14 * s - logoSize, cardTop + 12 * s, logoSize, logoSize),
+      10 * s,
+    );
+  }
+
+  var ry = cardTop + 74 * s;
+  for (final r in d.rows.take(3)) {
+    drawIcon(canvas, r.icon, Offset(colX, ry), 26 * s, const Color(0xFF7FD6F5));
+    drawText(canvas, r.text, Offset(colX + 34 * s, ry + 2 * s),
+        size: 22 * s, maxWidth: colWidth - 34 * s);
+    ry += 36 * s;
+  }
+}
+
+// Template 3: no box, text with shadow over a soft gradient.
+void stampMinimal(Canvas canvas, double w, double h, double s, StampData d) {
+  final fadeH = 330 * s;
+  canvas.drawRect(
+    Rect.fromLTWH(0, h - fadeH, w, fadeH),
+    Paint()
+      ..shader = ui.Gradient.linear(
+        Offset(0, h - fadeH),
+        Offset(0, h),
+        const [Color(0x00000000), Color(0xB3000000)],
+      ),
+  );
+
+  final left = 28 * s;
+  final logoSize = 84 * s;
+  final textW = w - left - 28 * s - logoSize - 16 * s;
+  var y = h - 24 * s - 215 * s;
+
+  y += drawFitText(canvas, d.title, Offset(left, y),
+          maxSize: 44 * s,
+          minSize: 26 * s,
+          maxWidth: textW,
+          weight: FontWeight.bold,
+          shadow: true) +
+      4 * s;
+  y += drawText(canvas, d.address, Offset(left, y),
+          size: 27 * s, maxWidth: textW, maxLines: 2, shadow: true) +
+      4 * s;
+  y += drawFitText(canvas, d.dateText, Offset(left, y),
+          maxSize: 25 * s, minSize: 16 * s, maxWidth: textW, shadow: true) +
+      4 * s;
+  y += drawFitText(canvas, d.coordText, Offset(left, y),
+          maxSize: 25 * s, minSize: 16 * s, maxWidth: textW, shadow: true) +
+      4 * s;
+  final weatherLine = d.rows.map((e) => e.text).join('    ');
+  drawFitText(canvas, weatherLine, Offset(left, y),
+      maxSize: 24 * s, minSize: 15 * s, maxWidth: textW, shadow: true);
+
+  if (d.logo != null) {
+    drawImageRounded(
+      canvas,
+      d.logo!,
+      Rect.fromLTWH(w - 28 * s - logoSize, h - 24 * s - logoSize, logoSize,
+          logoSize),
+      16 * s,
+    );
+  }
+}
+
+/// Draws the photo with the chosen stamp. Returns raw RGBA pixels.
+Future<StampResult> composeStamp({
+  required Uint8List photoBytes,
+  required int template,
+  required int maxShort,
+  required StampData data,
+}) async {
+  final codec = await ui.instantiateImageCodec(photoBytes);
+  final frame = await codec.getNextFrame();
+  final photo = frame.image;
+  final srcW = photo.width;
+  final srcH = photo.height;
+  final shortSide = math.min(srcW, srcH);
+  final k = shortSide > maxShort ? maxShort / shortSide : 1.0;
+  final w = (srcW * k).round();
+  final h = (srcH * k).round();
+  final s = math.min(w, h) / 1080.0;
+
+  final rec = ui.PictureRecorder();
+  final canvas = Canvas(rec);
+  canvas.drawImageRect(
+    photo,
+    Rect.fromLTWH(0, 0, srcW.toDouble(), srcH.toDouble()),
+    Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()),
+    Paint()..filterQuality = FilterQuality.medium,
+  );
+
+  final wd = w.toDouble();
+  final hd = h.toDouble();
+  if (template == 1) {
+    stampCompact(canvas, wd, hd, s, data);
+  } else if (template == 2) {
+    stampMinimal(canvas, wd, hd, s, data);
+  } else {
+    stampClassic(canvas, wd, hd, s, data);
   }
 
   final picture = rec.endRecording();
@@ -325,7 +593,79 @@ Future<({Uint8List rgba, int w, int h})> composeStamp({
   final bytes = await out.toByteData(format: ui.ImageByteFormat.rawRgba);
   photo.dispose();
   out.dispose();
-  return (rgba: bytes!.buffer.asUint8List(), w: w, h: h);
+  codec.dispose();
+  final rgba = bytes!.buffer.asUint8List(bytes.offsetInBytes, bytes.lengthInBytes);
+  return StampResult(rgba, w, h);
+}
+
+// ---------------------------------------------------------------------------
+// Small widgets
+// ---------------------------------------------------------------------------
+
+class GridPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final p = Paint()
+      ..color = const Color(0x88FFFFFF)
+      ..strokeWidth = 1;
+    for (var i = 1; i < 3; i++) {
+      final x = size.width * i / 3;
+      final y = size.height * i / 3;
+      canvas.drawLine(Offset(x, 0), Offset(x, size.height), p);
+      canvas.drawLine(Offset(0, y), Offset(size.width, y), p);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+}
+
+class _PanelBtn extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+  final bool active;
+
+  const _PanelBtn({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.active = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(12),
+      child: SizedBox(
+        width: 74,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 46,
+              height: 46,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: active
+                    ? const Color(0xFFFF7A33)
+                    : const Color(0xFF3A3A3A),
+              ),
+              child: Icon(icon, color: Colors.white, size: 24),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: Colors.white70, fontSize: 12),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -342,271 +682,28 @@ class CameraScreen extends StatefulWidget {
 class _CameraScreenState extends State<CameraScreen>
     with WidgetsBindingObserver {
   CameraController? _controller;
-  bool _busy = false;
+  final AppSettings _s = AppSettings();
+
+  bool _starting = false;
+  bool _panelOpen = false;
+  bool _shooting = false;
+  int _pending = 0;
+  Future<void> _queue = Future<void>.value();
   String _status = 'Getting ready...';
 
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addObserver(this);
-    _init();
-  }
+  StreamSubscription<Position>? _posSub;
+  Position? _pos;
+  DateTime? _posAt;
+  GeoContext? _ctx;
+  Future<GeoContext?>? _ctxFuture;
+  ui.Image? _logo;
 
-  @override
-  void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    _controller?.dispose();
-    super.dispose();
-  }
+  Uint8List? _lastThumb;
+  String _customTitle = '';
+  String _customAddress = '';
 
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    final c = _controller;
-    if (c == null || !c.value.isInitialized) return;
-    if (state == AppLifecycleState.inactive) {
-      c.dispose();
-    } else if (state == AppLifecycleState.resumed) {
-      _startCamera();
-    }
-  }
+  double _minZoom = 1;
+  double _maxZoom = 1;
+  double _zoom = 1;
 
-  Future<void> _init() async {
-    await _startCamera();
-    final ok = await _ensureLocationPermission();
-    if (!mounted) return;
-    setState(() => _status = ok ? 'GPS Camera' : 'Location permission needed');
-  }
-
-  Future<void> _startCamera() async {
-    if (_cameras.isEmpty) {
-      setState(() => _status = 'No camera found');
-      return;
-    }
-    final back = _cameras.firstWhere(
-      (c) => c.lensDirection == CameraLensDirection.back,
-      orElse: () => _cameras.first,
-    );
-    final controller = CameraController(
-      back,
-      ResolutionPreset.high,
-      enableAudio: false,
-    );
-    try {
-      await controller.initialize();
-      if (!mounted) return;
-      setState(() => _controller = controller);
-    } on CameraException catch (e) {
-      setState(() => _status = 'Camera error: ${e.description}');
-    }
-  }
-
-  Future<bool> _ensureLocationPermission() async {
-    if (!await Geolocator.isLocationServiceEnabled()) {
-      _snack('Please turn on Location (GPS).');
-      return false;
-    }
-    var perm = await Geolocator.checkPermission();
-    if (perm == LocationPermission.denied) {
-      perm = await Geolocator.requestPermission();
-    }
-    if (perm == LocationPermission.denied ||
-        perm == LocationPermission.deniedForever) {
-      _snack('Location permission is required.');
-      return false;
-    }
-    return true;
-  }
-
-  void _snack(String msg) {
-    if (!mounted) return;
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(msg)));
-  }
-
-  Future<void> _capture() async {
-    final controller = _controller;
-    if (_busy || controller == null || !controller.value.isInitialized) return;
-    setState(() => _busy = true);
-
-    try {
-      if (!await _ensureLocationPermission()) return;
-
-      final pos = await Geolocator.getCurrentPosition(
-        locationSettings: const LocationSettings(
-          accuracy: LocationAccuracy.best,
-          timeLimit: Duration(seconds: 15),
-        ),
-      );
-
-      // Fake GPS check (Android reports this flag; iOS does not).
-      if (pos.isMocked) {
-        _snack('Fake/mock location detected. Capture blocked.');
-        return;
-      }
-
-      // Address
-      String title = 'Location';
-      String address = 'Address unavailable (offline)';
-      try {
-        final marks =
-            await placemarkFromCoordinates(pos.latitude, pos.longitude);
-        if (marks.isNotEmpty) {
-          final p = marks.first;
-          String clean(String? v) => (v ?? '').trim();
-          final place = [
-            clean(p.locality).isNotEmpty
-                ? clean(p.locality)
-                : clean(p.subAdministrativeArea),
-            clean(p.administrativeArea),
-            clean(p.country),
-          ].where((e) => e.isNotEmpty).toList();
-          if (place.isNotEmpty) title = place.join(', ');
-          final addr = <String>[
-            clean(p.name),
-            clean(p.street),
-            clean(p.subLocality),
-            clean(p.locality),
-            clean(p.postalCode),
-          ].where((e) => e.isNotEmpty).toSet().toList();
-          if (addr.isNotEmpty) address = addr.join(', ');
-        }
-      } catch (_) {}
-
-      // Date and time with time-zone offset
-      final now = DateTime.now();
-      final off = now.timeZoneOffset;
-      final sign = off.isNegative ? '-' : '+';
-      final hh = off.inHours.abs().toString().padLeft(2, '0');
-      final mm = (off.inMinutes.abs() % 60).toString().padLeft(2, '0');
-      final dateText =
-          '${DateFormat('EEEE, dd MMMM yyyy hh:mm:ss a').format(now)} $sign$hh:$mm';
-      final coordText = 'Lat ${pos.latitude.toStringAsFixed(6)}   '
-          'Long ${pos.longitude.toStringAsFixed(6)}';
-
-      // Photo
-      final shot = await controller.takePicture();
-      final photoJpg = await compute(prepareImage, shot.path);
-
-      // Map, weather and logo (need internet; skipped quietly if offline)
-      final mapF = fetchMapImage(pos.latitude, pos.longitude);
-      final weatherF = fetchWeather(pos.latitude, pos.longitude);
-      final logoF = loadLogo();
-      final map = await mapF;
-      final weather = await weatherF;
-      final logo = await logoF;
-
-      final rows = <StampRow>[];
-      if (weather != null) {
-        final t = weather['temperature_2m'] as num?;
-        final ws = weather['wind_speed_10m'] as num?;
-        final wd = weather['wind_direction_10m'] as num?;
-        final hu = weather['relative_humidity_2m'] as num?;
-        if (t != null) {
-          rows.add(StampRow(Icons.thermostat, '${t.round()}\u00B0C'));
-        }
-        if (ws != null) {
-          final dir = wd != null ? ' ${compass(wd)}' : '';
-          rows.add(StampRow(Icons.air, '${ws.round()} km/h$dir'));
-        }
-        if (hu != null) {
-          rows.add(StampRow(Icons.water_drop, '${hu.round()}%'));
-        }
-      }
-      rows.add(StampRow(Icons.terrain, '${pos.altitude.round()} m'));
-      if (weather == null) {
-        rows.add(StampRow(Icons.gps_fixed, '\u00B1${pos.accuracy.round()} m'));
-      }
-
-      final stamped = await composeStamp(
-        photoJpg: photoJpg,
-        title: title,
-        address: address,
-        dateText: dateText,
-        coordText: coordText,
-        rows: rows,
-        map: map,
-        logo: logo,
-      );
-      final jpg = await compute(
-        encodeJpgFromRgba,
-        {'rgba': stamped.rgba, 'w': stamped.w, 'h': stamped.h},
-      );
-
-      final outPath =
-          '${Directory.systemTemp.path}/gps_${DateTime.now().millisecondsSinceEpoch}.jpg';
-      await File(outPath).writeAsBytes(jpg);
-      await Gal.putImage(outPath, album: 'GPS Camera');
-
-      try {
-        File(shot.path).deleteSync();
-        File(outPath).deleteSync();
-      } catch (_) {}
-
-      _snack('Photo saved to gallery (album: GPS Camera)');
-    } catch (e) {
-      _snack('Error: $e');
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final c = _controller;
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: SafeArea(
-        child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-              child: Row(
-                children: [
-                  const Icon(Icons.location_on, color: Color(0xFFFF5733)),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: Text(
-                      _status,
-                      style: const TextStyle(color: Colors.white70),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            Expanded(
-              child: c != null && c.value.isInitialized
-                  ? Center(child: CameraPreview(c))
-                  : const Center(child: CircularProgressIndicator()),
-            ),
-            Padding(
-              padding: const EdgeInsets.all(20),
-              child: GestureDetector(
-                onTap: _capture,
-                child: Container(
-                  width: 74,
-                  height: 74,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    border: Border.all(color: Colors.white, width: 4),
-                    color: _busy ? Colors.grey : Colors.white24,
-                  ),
-                  child: _busy
-                      ? const Padding(
-                          padding: EdgeInsets.all(22),
-                          child: CircularProgressIndicator(
-                            strokeWidth: 3,
-                            color: Colors.white,
-                          ),
-                        )
-                      : const Icon(Icons.camera_alt,
-                          color: Colors.white, size: 32),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
+  String get _lastPho
