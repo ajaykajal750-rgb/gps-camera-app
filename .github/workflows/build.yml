@@ -21,20 +21,29 @@ jobs:
           channel: stable
           cache: true
 
+      - name: Make logo image
+        run: |
+          pip install pillow numpy
+          python3 make_logo.py
+
       - name: Generate Android project, keep our own files
         run: |
           mkdir -p /tmp/keep
           cp -r lib /tmp/keep/lib
+          cp -r assets /tmp/keep/assets
           cp pubspec.yaml /tmp/keep/pubspec.yaml
           flutter create --platforms=android --org com.example.gpscamera --project-name gps_camera_app .
           rm -rf lib
           cp -r /tmp/keep/lib lib
+          rm -rf assets
+          cp -r /tmp/keep/assets assets
           cp /tmp/keep/pubspec.yaml pubspec.yaml
 
       - name: Add permissions and set minSdk 24
         run: |
           sed -i '/<manifest/a\    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />\n    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />\n    <uses-permission android:name="android.permission.INTERNET" />' android/app/src/main/AndroidManifest.xml
           sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/; s/minSdkVersion flutter.minSdkVersion/minSdkVersion 24/' android/app/build.gradle*
+          sed -i 's/android:label="[^"]*"/android:label="GPS Camera"/' android/app/src/main/AndroidManifest.xml
 
       - name: Gradle tweaks (newer compileSdk, skip lint)
         run: |
@@ -58,6 +67,9 @@ jobs:
           EOF
 
       - run: flutter pub get
+
+      - name: Create app icons from logo
+        run: dart run flutter_launcher_icons
 
       - run: flutter build apk --release
 
